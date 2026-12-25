@@ -193,9 +193,25 @@
     // =========================================================================
     const STORAGE_KEY = 'hem_kurs_sonu_state_v1';
     const TEMPLATE_FILENAME = 'yeni kurs sonu işlemleri programı.xlsx';
+    // Sistemin aynı klasörde otomatik arayacağı hazır şablon dosya adları (öncelik sırasına göre)
+    const TEMPLATE_CANDIDATES = [
+      'sablon.xlsx',
+      'yeni kurs sonu işlemleri programı.xlsx',
+      'template.xlsx'
+    ];
     const MAX_TRAINEES = 25;
     const MAX_MODULES = 25;
     const MAX_CRITERIA = 15;
+
+    const WEEKDAYS = [
+      { key: 'Pazartesi', label: 'Pazartesi', short: 'Pzt' },
+      { key: 'Salı',      label: 'Salı',      short: 'Sal' },
+      { key: 'Çarşamba',  label: 'Çarşamba',  short: 'Çar' },
+      { key: 'Perşembe',  label: 'Perşembe',  short: 'Per' },
+      { key: 'Cuma',      label: 'Cuma',      short: 'Cum' },
+      { key: 'Cumartesi', label: 'Cumartesi', short: 'Cmt' },
+      { key: 'Pazar',     label: 'Pazar',     short: 'Paz' }
+    ];
 
     const STEPS = [
       { id: 1, title: 'Kurs Bilgileri', short: 'Kurs' },
@@ -229,7 +245,7 @@
           academicYear: '2026-2027 EĞİTİM ÖĞRETİM YILI',
           teacherName: '',
           courseName: '',
-          courseDays: '',
+          courseDays: [],
           totalHours: '',
           courseNumber: '',
           startDate: '',
@@ -257,11 +273,45 @@
     let templateBuffer = null;
     let templateSourceLabel = '';
     let templateAutoChecked = false;
+    let templateLoading = false;
+    let templateIsAutoLoaded = false;
     let isGeneratingExcel = false;
 
     // =========================================================================
     // 2. DURUM YÖNETİMİ VE YARDIMCI FONKSİYONLAR
     // =========================================================================
+    /**
+     * Eski metin formatındaki ("Pazartesi - Cuma") veya dizi formatındaki kurs günlerini
+     * standart haftanın günleri dizisine (['Pazartesi', ...]) dönüştürür.
+     */
+    function normalizeCourseDays(raw) {
+      const validKeys = WEEKDAYS.map(d => d.key);
+      if (Array.isArray(raw)) {
+        const set = new Set(raw.filter(d => validKeys.includes(d)));
+        return validKeys.filter(k => set.has(k));
+      }
+      if (typeof raw === 'string' && raw.trim() !== '') {
+        let upper = raw.toLocaleUpperCase('tr-TR');
+        const found = new Set();
+        // Önce birleşik/uzun gün adlarını kontrol et (Pazartesi -> Pazar, Cumartesi -> Cuma çakışmasını önler)
+        if (/PAZARTES|PTES|PZT/.test(upper)) {
+          found.add('Pazartesi');
+          upper = upper.replace(/PAZARTES[İI]?|PTES[İI]?|PZT/g, ' ');
+        }
+        if (/CUMARTES|CTES|CMT|CUMT/.test(upper)) {
+          found.add('Cumartesi');
+          upper = upper.replace(/CUMARTES[İI]?|CTES[İI]?|CMT|CUMT/g, ' ');
+        }
+        if (/SALI|\bSAL\b/.test(upper)) found.add('Salı');
+        if (/ÇARŞAMBA|CARSAMBA|\bÇAR\b|\bCAR\b/.test(upper)) found.add('Çarşamba');
+        if (/PERŞEMBE|PERSEMBE|\bPER\b/.test(upper)) found.add('Perşembe');
+        if (/CUMA|\bCUM\b/.test(upper)) found.add('Cuma');
+        if (/PAZAR|\bPAZ\b/.test(upper)) found.add('Pazar');
+        return validKeys.filter(k => found.has(k));
+      }
+      return [];
+    }
+
     function loadState() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
@@ -280,6 +330,7 @@
           appCriteria: parsed.appCriteria || {},
           appScores: parsed.appScores || {}
         };
+        merged.course.courseDays = normalizeCourseDays(merged.course.courseDays);
         merged.currentStep = Math.max(1, Math.min(STEPS.length, Number(merged.currentStep) || 1));
         merged.course.moduleCount = Math.max(1, Math.min(MAX_MODULES, Number(merged.course.moduleCount) || 1));
         while (merged.modules.length < merged.course.moduleCount) {
@@ -559,26 +610,59 @@
               class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:ring-2 focus:ring-navy-600 outline-none" />
           </div>
 
-          <div>
-            <label class="block text-xs font-semibold text-slate-700 mb-1">Kurs Günleri <span class="text-slate-400 font-normal">(E10)</span></label>
-            <input type="text" placeholder="Örn: Pazartesi - Çarşamba - Cuma" value="${escapeHtml(c.courseDays)}"
-              oninput="updateCourseField('courseDays', this.value)"
-              class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:ring-2 focus:ring-navy-600 outline-none" />
+          <div class="md:col-span-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label class="block text-xs font-semibold text-slate-700">
+                Kurs Günleri <span class="text-slate-400 font-normal">(Şablondaki Gün Kutucukları)</span>
+              </label>
+              <div class="flex items-center gap-1.5">
+                <button type="button" onclick="setCourseDaysPreset('weekdays')" class="px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 transition">Hafta İçi</button>
+                <button type="button" onclick="setCourseDaysPreset('weekend')" class="px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 transition">Hafta Sonu</button>
+                <button type="button" onclick="setCourseDaysPreset('clear')" class="px-2 py-0.5 rounded-md text-[11px] font-medium text-rose-600 hover:bg-rose-50 transition">Temizle</button>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+              ${(() => {
+                const selectedDays = normalizeCourseDays(c.courseDays);
+                return WEEKDAYS.map(day => {
+                  const checked = selectedDays.includes(day.key);
+                  return `
+                    <label class="flex items-center gap-2 px-3 py-2.5 rounded-xl border text-xs font-semibold cursor-pointer select-none transition ${
+                      checked
+                        ? 'bg-navy-700 text-white border-navy-800 shadow-sm'
+                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                    }">
+                      <input type="checkbox" ${checked ? 'checked' : ''}
+                        onchange="toggleCourseDay('${day.key}')"
+                        class="w-4 h-4 rounded border-slate-300 accent-sky-400 cursor-pointer" />
+                      <span class="truncate">${day.label}</span>
+                    </label>
+                  `;
+                }).join('');
+              })()}
+            </div>
+            <p class="text-[11px] text-slate-500 mt-1.5">
+              ${(() => {
+                const selectedDays = normalizeCourseDays(c.courseDays);
+                return selectedDays.length > 0
+                  ? `Seçili günler (${selectedDays.length}): <strong>${selectedDays.join(', ')}</strong>`
+                  : 'Kursun yapıldığı günleri yukarıdaki kutucuklardan işaretleyin.';
+              })()}
+            </p>
           </div>
 
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-xs font-semibold text-slate-700 mb-1">Toplam Saat <span class="text-slate-400 font-normal">(E11)</span></label>
-              <input type="number" min="1" max="2000" placeholder="160" value="${escapeHtml(c.totalHours)}"
-                oninput="updateCourseField('totalHours', this.value)"
-                class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm font-semibold focus:ring-2 focus:ring-navy-600 outline-none" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-700 mb-1">Kurs Numarası <span class="text-slate-400 font-normal">(E12)</span></label>
-              <input type="text" placeholder="2026-5301" value="${escapeHtml(c.courseNumber)}"
-                oninput="updateCourseField('courseNumber', this.value)"
-                class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm font-mono focus:ring-2 focus:ring-navy-600 outline-none" />
-            </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Toplam Saat <span class="text-slate-400 font-normal">(E11)</span></label>
+            <input type="number" min="1" max="2000" placeholder="160" value="${escapeHtml(c.totalHours)}"
+              oninput="updateCourseField('totalHours', this.value)"
+              class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm font-semibold focus:ring-2 focus:ring-navy-600 outline-none" />
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Kurs Numarası <span class="text-slate-400 font-normal">(E12)</span></label>
+            <input type="text" placeholder="2026-5301" value="${escapeHtml(c.courseNumber)}"
+              oninput="updateCourseField('courseNumber', this.value)"
+              class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm font-mono focus:ring-2 focus:ring-navy-600 outline-none" />
           </div>
 
           <div>
@@ -647,98 +731,23 @@
       saveState();
     }
 
-    // =========================================================================
-    // 5. ADIM 2: KURSİYERLER (KURSİYERLER: E6:G30)
-    // =========================================================================
-    function renderStep2() {
-      const count = state.trainees.length;
-      const femaleCount = state.trainees.filter(t => t.gender === 'Bayan').length;
-      const maleCount = count - femaleCount;
-
-      return `
-        <div class="mb-5 pb-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <h2 class="text-xl font-bold text-navy-900">2. Kursiyer Listesi</h2>
-            <p class="text-sm text-slate-500 mt-0.5">En fazla 25 kursiyer eklenebilir. <strong>KURSİYERLER</strong> sayfasında <strong>E6:G30</strong> aralığına yazılır.</p>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="px-3 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-              Toplam: ${count} / ${MAX_TRAINEES} (Bayan: ${femaleCount}, Erkek: ${maleCount})
-            </span>
-            <button type="button" onclick="openBulkPasteModal()" ${count >= MAX_TRAINEES ? 'disabled' : ''}
-              class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-sky-600 hover:bg-sky-700 text-white disabled:opacity-40 transition shadow-sm">
-              Toplu İsim Yapıştır
-            </button>
-            <button type="button" onclick="addTrainee()" ${count >= MAX_TRAINEES ? 'disabled' : ''}
-              class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-navy-700 hover:bg-navy-800 text-white disabled:opacity-40 transition shadow-sm">
-              + Kursiyer Ekle
-            </button>
-          </div>
-        </div>
-
-        ${count === 0 ? `
-          <div class="py-12 text-center rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50">
-            <p class="text-sm font-semibold text-slate-700">Henüz kursiyer eklenmedi.</p>
-            <p class="text-xs text-slate-500 mt-1">Tek tek ekleyebilir veya e-Yaygın / Excel listenizden toplu yapıştırabilirsiniz.</p>
-            <div class="mt-4 flex justify-center gap-2">
-              <button type="button" onclick="addTrainee()" class="px-4 py-2 rounded-xl bg-navy-700 text-white text-xs font-semibold hover:bg-navy-800">+ İlk Kursiyeri Ekle</button>
-              <button type="button" onclick="openBulkPasteModal()" class="px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-100">Toplu Yapıştır</button>
-            </div>
-          </div>
-        ` : `
-          <div class="overflow-x-auto rounded-xl border border-slate-200">
-            <table class="w-full text-sm text-left">
-              <thead class="bg-slate-100 text-slate-700 text-xs uppercase font-semibold border-b border-slate-200">
-                <tr>
-                  <th class="px-3 py-3 w-12 text-center">S.No</th>
-                  <th class="px-3 py-3">Adı - Soyadı (E)</th>
-                  <th class="px-3 py-3 w-44">T.C. İlk 4 Rakam (F)</th>
-                  <th class="px-3 py-3 w-36">Cinsiyet (G)</th>
-                  <th class="px-3 py-3 w-16 text-center">Sil</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-slate-100 bg-white">
-                ${state.trainees.map((t, idx) => `
-                  <tr class="hover:bg-slate-50">
-                    <td class="px-3 py-2 text-center text-xs font-bold text-slate-400">${idx + 1}</td>
-                    <td class="px-3 py-2">
-                      <input type="text" placeholder="Ad Soyad" value="${escapeHtml(t.fullName)}"
-                        oninput="updateTrainee(${idx}, 'fullName', this.value)"
-                        class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:ring-2 focus:ring-navy-600 outline-none" />
-                    </td>
-                    <td class="px-3 py-2">
-                      <input type="text" maxlength="4" placeholder="1234" value="${escapeHtml(t.tcFirst4)}"
-                        oninput="updateTrainee(${idx}, 'tcFirst4', this.value.replace(/[^0-9]/g, '').slice(0, 4))"
-                        class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:ring-2 focus:ring-navy-600 outline-none" />
-                    </td>
-                    <td class="px-3 py-2">
-                      <select onchange="updateTrainee(${idx}, 'gender', this.value)"
-                        class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm bg-white focus:ring-2 focus:ring-navy-600 outline-none">
-                        <option value="Bayan" ${t.gender === 'Bayan' ? 'selected' : ''}>Bayan</option>
-                        <option value="Erkek" ${t.gender === 'Erkek' ? 'selected' : ''}>Erkek</option>
-                      </select>
-                    </td>
-                    <td class="px-3 py-2 text-center">
-                      <button type="button" onclick="removeTrainee(${idx})" title="Kursiyeri Sil"
-                        class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition">
-                        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
-                      </button>
-                    </td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        `}
-      `;
+    function toggleCourseDay(dayKey) {
+      const current = new Set(normalizeCourseDays(state.course.courseDays));
+      if (current.has(dayKey)) current.delete(dayKey);
+      else current.add(dayKey);
+      state.course.courseDays = WEEKDAYS.map(d => d.key).filter(k => current.has(k));
+      saveState();
+      render();
     }
 
-    function addTrainee() {
-      if (state.trainees.length >= MAX_TRAINEES) {
-        showToast('En fazla 25 kursiyer ekleyebilirsiniz.', 'warning');
-        return;
+    function setCourseDaysPreset(preset) {
+      if (preset === 'weekdays') {
+        state.course.courseDays = ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma'];
+      } else if (preset === 'weekend') {
+        state.course.courseDays = ['Cumartesi', 'Pazar'];
+      } else {
+        state.course.courseDays = [];
       }
-      state.trainees.push({ fullName: '', tcFirst4: '', gender: 'Bayan' });
       saveState();
       render();
     }
@@ -1529,25 +1538,57 @@
         <!-- Alt Bölüm: Şablon Yükleme & Excel İndir -->
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div class="lg:col-span-7 space-y-4">
-            <div class="p-5 rounded-2xl border-2 ${hasTemplate ? 'border-emerald-300 bg-emerald-50/50' : 'border-dashed border-slate-300 bg-slate-50'} transition"
+            <div class="p-5 rounded-2xl border-2 ${
+              hasTemplate
+                ? 'border-emerald-300 bg-emerald-50/50'
+                : templateLoading
+                  ? 'border-sky-300 bg-sky-50/50'
+                  : 'border-dashed border-slate-300 bg-slate-50'
+            } transition"
               ondragover="event.preventDefault(); this.classList.add('border-navy-600', 'bg-navy-50/40')"
               ondragleave="this.classList.remove('border-navy-600', 'bg-navy-50/40')"
               ondrop="handleTemplateDrop(event)">
 
-              ${hasTemplate ? `
+              ${templateLoading ? `
+                <div class="flex items-center gap-4 py-4">
+                  <div class="w-12 h-12 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                    <svg class="animate-spin w-6 h-6" fill="none" viewBox="0 0 24 24">
+                      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="text-sm font-bold text-sky-900">Sistem Şablonu Yükleniyor...</div>
+                    <p class="text-xs text-sky-700 mt-0.5">Hazır Excel şablonu otomatik olarak alınıyor, lütfen bekleyin.</p>
+                  </div>
+                </div>
+              ` : hasTemplate ? `
                 <div class="flex items-start gap-4">
                   <div class="w-12 h-12 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-sm">
                     <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
                   </div>
                   <div class="flex-1 min-w-0">
                     <div class="text-base font-bold text-emerald-900">${escapeHtml(templateSourceLabel)}</div>
-                    <p class="text-xs text-emerald-700 mt-1">
-                      Boyut: <strong>${sizeKb} KB</strong> • Tüm stiller, çizimler, yazıcı ayarları ve formüller bayt bazında korunacaktır.
+                    <p class="text-xs text-emerald-800 mt-1">
+                      ${templateIsAutoLoaded
+                        ? 'Ek bir dosya seçmenize gerek yok. Sağdaki yeşil butona basarak doldurulmuş Excel dosyanızı hemen indirebilirsiniz.'
+                        : 'Seçtiğiniz özel şablon aktif. Sağdaki yeşil butona basarak doldurulmuş Excel dosyanızı indirebilirsiniz.'
+                      }
                     </p>
-                    <label class="inline-flex items-center gap-1.5 mt-3 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 cursor-pointer transition">
-                      Farklı Şablon Seç
-                      <input type="file" accept=".xlsx" class="hidden" onchange="handleTemplateFileInput(event)" />
-                    </label>
+                    <p class="text-[11px] text-emerald-700 mt-1">
+                      Boyut: <strong>${sizeKb} KB</strong> • Tüm stiller, çizimler, yazıcı ayarları ve formüller korunur.
+                    </p>
+                    <div class="mt-3 flex flex-wrap items-center gap-2">
+                      <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-600 border border-slate-300 hover:bg-slate-50 cursor-pointer transition">
+                        İsteğe Bağlı: Farklı Şablon (.xlsx) Kullan
+                        <input type="file" accept=".xlsx" class="hidden" onchange="handleTemplateFileInput(event)" />
+                      </label>
+                      ${!templateIsAutoLoaded ? `
+                        <button type="button" onclick="tryAutoLoadTemplate(true)" class="px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-700 hover:bg-emerald-100 transition">
+                          Varsayılan Sistem Şablonuna Dön
+                        </button>
+                      ` : ''}
+                    </div>
                   </div>
                 </div>
               ` : `
@@ -1555,25 +1596,30 @@
                   <div class="w-14 h-14 mx-auto rounded-2xl bg-navy-100 text-navy-700 flex items-center justify-center mb-3">
                     <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/></svg>
                   </div>
-                  <h3 class="text-sm font-bold text-slate-800">Excel Şablon Dosyasını (.xlsx) Yükleyin</h3>
+                  <h3 class="text-sm font-bold text-slate-800">Sistem Şablonu Bulunamadı — Manuel Yükleyebilirsiniz</h3>
                   <p class="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-                    Bilgisayarınızdaki güncel <strong>${TEMPLATE_FILENAME}</strong> dosyasını buraya sürükleyip bırakın veya seçin.
+                    Sunucuda hazır şablon bulunamadıysa bilgisayarınızdaki <strong>.xlsx</strong> şablon dosyasını buraya sürükleyip bırakabilir veya seçebilirsiniz.
                   </p>
-                  <label class="inline-flex items-center gap-2 mt-4 px-5 py-2.5 rounded-xl text-sm font-semibold bg-navy-700 hover:bg-navy-800 text-white cursor-pointer transition shadow-sm">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>
-                    Şablon Dosyası Seç (.xlsx)
-                    <input type="file" accept=".xlsx" class="hidden" onchange="handleTemplateFileInput(event)" />
-                  </label>
+                  <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    <label class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-navy-700 hover:bg-navy-800 text-white cursor-pointer transition shadow-sm">
+                      <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>
+                      Şablon Dosyası Seç (.xlsx)
+                      <input type="file" accept=".xlsx" class="hidden" onchange="handleTemplateFileInput(event)" />
+                    </label>
+                    <button type="button" onclick="tryAutoLoadTemplate(true)" class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 transition">
+                      Sistem Şablonunu Tekrar Dene
+                    </button>
+                  </div>
                 </div>
               `}
             </div>
 
-            <!-- Uyumluluk Rozeti -->
+            <!-- Uyumluluk & Kullanım Rozeti -->
             <div class="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-3">
               <svg class="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>
               <div>
-                <div class="font-bold">Eski ve yeni tüm Excel sürümleriyle (Excel 2007-2024, WPS, LibreOffice) %100 uyumlu — şablon biçimlendirmesi korunur</div>
-                <p class="mt-1 text-emerald-800">Dosya yeniden oluşturulmaz ve sharedStrings.xml bozulmaz; yalnızca veri hücreleri inlineStr/sayı olarak yamalanır.</p>
+                <div class="font-bold">Tüm Excel sürümleriyle %100 uyumlu — şablon biçimlendirmesi korunur</div>
+                <p class="mt-1 text-emerald-800">İndirilen dosyayı Excel'de açtığınızda üstte sarı uyarı çubuğu çıkarsa tüm formüllerin hesaplanması için <strong>"Düzenlemeyi Etkinleştir"</strong> butonuna tıklamanız yeterlidir.</p>
               </div>
             </div>
           </div>
@@ -1601,12 +1647,14 @@
                 </li>
                 <li class="flex items-center justify-between py-1.5">
                   <span class="text-slate-600">Şablon Dosyası</span>
-                  <span class="font-bold ${hasTemplate ? 'text-emerald-600' : 'text-rose-600'}">${hasTemplate ? 'Hazır ✓' : 'Yüklenmedi'}</span>
+                  <span class="font-bold ${hasTemplate ? 'text-emerald-600' : templateLoading ? 'text-sky-600' : 'text-rose-600'}">
+                    ${hasTemplate ? (templateIsAutoLoaded ? 'Sistemde Hazır ✓' : 'Özel Şablon Hazır ✓') : templateLoading ? 'Yükleniyor...' : 'Yüklenmedi'}
+                  </span>
                 </li>
               </ul>
             </div>
 
-            <button type="button" onclick="generateAndDownloadExcel()" ${(!hasTemplate || isGeneratingExcel) ? 'disabled' : ''}
+            <button type="button" onclick="generateAndDownloadExcel()" ${(!hasTemplate || isGeneratingExcel || templateLoading) ? 'disabled' : ''}
               class="mt-6 w-full py-3.5 px-5 rounded-xl text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed transition shadow-md flex items-center justify-center gap-2">
               ${isGeneratingExcel ? `
                 <svg class="animate-spin w-5 h-5 text-white" fill="none" viewBox="0 0 24 24">
@@ -1631,21 +1679,62 @@
     const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
     const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 
-    async function tryAutoLoadTemplate() {
-      if (templateAutoChecked) return;
+    /**
+     * Bir ArrayBuffer'ın geçerli ZIP/.xlsx dosyası olup olmadığını (PK imzası) doğrular.
+     */
+    function isValidXlsxBuffer(buf) {
+      if (!buf || buf.byteLength < 1000) return false;
+      const bytes = new Uint8Array(buf, 0, 4);
+      return bytes[0] === 0x50 && bytes[1] === 0x4B;
+    }
+
+    /**
+     * Sunucuda index.html ile aynı klasörde bulunan hazır Excel şablonunu otomatik yükler.
+     */
+    async function tryAutoLoadTemplate(forceRetry = false) {
+      if (templateAutoChecked && !forceRetry) return;
       templateAutoChecked = true;
+      templateLoading = true;
+      if (state.currentStep === 7) render();
+
       try {
-        const response = await fetch('./' + encodeURI(TEMPLATE_FILENAME));
-        if (response.ok) {
-          const buf = await response.arrayBuffer();
-          if (buf && buf.byteLength > 1000) {
-            templateBuffer = buf;
-            templateSourceLabel = 'Şablon Otomatik Yüklendi ✓';
-            if (state.currentStep === 7) render();
+        // Her aday dosya adı için olası URL kodlamalarını sırayla dene
+        const urlsToTry = [];
+        for (const name of TEMPLATE_CANDIDATES) {
+          urlsToTry.push({ name, url: './' + encodeURIComponent(name) });
+          const nfd = name.normalize('NFD');
+          if (nfd !== name) {
+            urlsToTry.push({ name, url: './' + encodeURIComponent(nfd) });
           }
+        }
+
+        for (const item of urlsToTry) {
+          try {
+            const response = await fetch(item.url, { cache: 'no-cache' });
+            if (!response.ok) continue;
+            const buf = await response.arrayBuffer();
+            if (isValidXlsxBuffer(buf)) {
+              templateBuffer = buf;
+              templateIsAutoLoaded = true;
+              templateSourceLabel = 'Sistem Şablonu Hazır ✓';
+              if (forceRetry) {
+                showToast('Hazır sistem şablonu başarıyla yüklendi.', 'success');
+              }
+              return;
+            }
+          } catch (innerErr) {
+            // Sıradaki aday dosya adına geç
+          }
+        }
+
+        if (forceRetry) {
+          showToast('Sunucuda hazır şablon bulunamadı. Lütfen sablon.xlsx dosyasının GitHub deposuna yüklendiğinden emin olun.', 'warning');
         }
       } catch (err) {
         console.info('Otomatik şablon yükleme atlandı:', err.message);
+      } finally {
+        templateLoading = false;
+        if (state.currentStep === 7) render();
       }
     }
 
@@ -1666,9 +1755,15 @@
         return;
       }
       try {
-        templateBuffer = await file.arrayBuffer();
-        templateSourceLabel = `Şablon Yüklendi: ${file.name} ✓`;
-        showToast('Excel şablonu başarıyla yüklendi.', 'success');
+        const buf = await file.arrayBuffer();
+        if (!isValidXlsxBuffer(buf)) {
+          showToast('Seçilen dosya geçerli bir .xlsx şablonu değil.', 'error');
+          return;
+        }
+        templateBuffer = buf;
+        templateIsAutoLoaded = false;
+        templateSourceLabel = `Özel Şablon Yüklendi: ${file.name} ✓`;
+        showToast('Özel Excel şablonu başarıyla yüklendi.', 'success');
         render();
       } catch (err) {
         console.error(err);
@@ -1832,7 +1927,13 @@
       const extLstNode = Array.from(cellEl.childNodes).find(n => n.nodeType === 1 && n.localName === 'extLst') || null;
 
       // 6) Tipe göre yeni değer öğesini yaz
-      if (type === 'number') {
+      if (type === 'boolean') {
+        cellEl.setAttribute('t', 'b');
+        const vEl = sheetDoc.createElementNS(ns, 'v');
+        vEl.textContent = value ? '1' : '0';
+        if (extLstNode) cellEl.insertBefore(vEl, extLstNode);
+        else cellEl.appendChild(vEl);
+      } else if (type === 'number') {
         const num = Number(value);
         if (!isFinite(num)) {
           cellEl.removeAttribute('t');
@@ -1886,6 +1987,265 @@
         }
       }
       return null;
+    }
+
+    /**
+     * ZIP içi göreli bir yolu (örn: ../ctrlProps/ctrlProp1.xml) tam yola çözümler.
+     */
+    function resolveZipRelativePath(baseFilePath, target) {
+      if (!target) return '';
+      if (target.startsWith('/')) return target.replace(/^\/+/, '');
+      const baseParts = baseFilePath.split('/');
+      baseParts.pop();
+      for (const part of target.split('/')) {
+        if (part === '' || part === '.') continue;
+        if (part === '..') baseParts.pop();
+        else baseParts.push(part);
+      }
+      return baseParts.join('/');
+    }
+
+    /**
+     * Bir OOXML parçasının .rels ilişki dosyasının yolunu döndürür.
+     */
+    function getRelsPath(filePath) {
+      const idx = filePath.lastIndexOf('/');
+      if (idx === -1) return `_rels/${filePath}.rels`;
+      return `${filePath.slice(0, idx)}/_rels/${filePath.slice(idx + 1)}.rels`;
+    }
+
+    /**
+     * VML metin kutusundaki basit HTML varlıklarını çözer.
+     */
+    function decodeHtmlEntities(str) {
+      return String(str || '')
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+        .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"');
+    }
+
+    /**
+     * Bir onay kutusu etiket metninden haftanın günü indeksini (0=Pazartesi .. 6=Pazar) belirler.
+     */
+    function matchWeekdayIndexFromText(rawText) {
+      const text = decodeHtmlEntities(rawText).replace(/<[^>]+>/g, ' ').trim();
+      if (!text) return -1;
+      const upper = text.toLocaleUpperCase('tr-TR');
+      if (/PAZARTES|PTES|PZT/.test(upper)) return 0;
+      if (/CUMARTES|CTES|CMT|CUMT/.test(upper)) return 5;
+      if (/SALI|\bSAL\b/.test(upper)) return 1;
+      if (/ÇARŞAMBA|CARSAMBA|\bÇAR\b|\bCAR\b/.test(upper)) return 2;
+      if (/PERŞEMBE|PERSEMBE|\bPER\b/.test(upper)) return 3;
+      if (/CUMA|\bCUM\b/.test(upper)) return 4;
+      if (/PAZAR|\bPAZ\b/.test(upper)) return 6;
+      return -1;
+    }
+
+    /**
+     * Excel FmlaLink ifadesini (örn: "Sayfa3!$B$10" veya "$E$10") sayfa/sütun/satır bileşenlerine ayırır.
+     */
+    function parseFmlaLink(fmlaLink, defaultSheetName) {
+      if (!fmlaLink) return null;
+      let s = String(fmlaLink).trim().replace(/^=/, '');
+      let sheetName = defaultSheetName;
+      const bangIdx = s.lastIndexOf('!');
+      if (bangIdx !== -1) {
+        sheetName = s.slice(0, bangIdx).trim().replace(/^'(.*)'$/, '$1').replace(/''/g, "'");
+        s = s.slice(bangIdx + 1).trim();
+      }
+      s = s.split(':')[0].replace(/\$/g, '').toUpperCase();
+      const m = /^([A-Z]+)(\d+)$/.exec(s);
+      if (!m) return null;
+      return { sheetName, col: m[1], row: parseInt(m[2], 10) };
+    }
+
+    /**
+     * BAŞLIK sayfasındaki Form Control gün kutucuklarını (VML + ctrlProps + bağlı hücreler)
+     * seçili kurs günlerine göre işaretler.
+     */
+    async function patchBaslikDayCheckboxes(zip, parser, sheetPathMap, baslikPath, baslikDoc, selectedDays) {
+      const selectedSet = new Set(normalizeCourseDays(selectedDays));
+      const linkedCellUpdates = [];
+
+      // 1) BAŞLIK sayfasının .rels dosyasından ctrlProps ve vmlDrawing yollarını topla
+      const baslikRelsPath = getRelsPath(baslikPath);
+      const baslikRelsFile = zip.file(baslikRelsPath);
+      if (!baslikRelsFile) {
+        return { foundCheckboxes: false, linkedCellUpdates };
+      }
+
+      const baslikRelsDoc = parseXmlSafe(parser, await baslikRelsFile.async('string'), baslikRelsPath);
+      const ridToTarget = new Map();
+      const vmlPaths = new Set();
+      Array.from(baslikRelsDoc.getElementsByTagNameNS('*', 'Relationship')).forEach(rel => {
+        const id = rel.getAttribute('Id');
+        const target = rel.getAttribute('Target') || '';
+        const type = (rel.getAttribute('Type') || '').toLowerCase();
+        if (!id || !target) return;
+        const resolved = resolveZipRelativePath(baslikPath, target);
+        ridToTarget.set(id, resolved);
+        if (type.includes('vmldrawing') || resolved.toLowerCase().endsWith('.vml')) {
+          vmlPaths.add(resolved);
+        }
+      });
+
+      // 2) BAŞLIK XML içindeki <control shapeId="..." r:id="..."/> eşleşmelerini çıkar
+      const shapeIdToCtrlProp = new Map();
+      Array.from(baslikDoc.getElementsByTagNameNS('*', 'control')).forEach(ctrl => {
+        const shapeId = ctrl.getAttribute('shapeId');
+        const rid = ctrl.getAttributeNS(REL_NS, 'id') || ctrl.getAttribute('r:id');
+        if (shapeId && rid && ridToTarget.has(rid) && !shapeIdToCtrlProp.has(shapeId)) {
+          shapeIdToCtrlProp.set(shapeId, ridToTarget.get(rid));
+        }
+      });
+
+      // 3) VML çizim dosyasındaki tüm Checkbox şekillerini tara
+      const checkboxes = [];
+      const vmlContents = new Map();
+
+      for (const vmlPath of vmlPaths) {
+        const vmlFile = zip.file(vmlPath);
+        if (!vmlFile) continue;
+        const vmlText = await vmlFile.async('string');
+        vmlContents.set(vmlPath, vmlText);
+
+        const shapeRegex = /<v:shape\b[\s\S]*?<\/v:shape>/gi;
+        let match;
+        while ((match = shapeRegex.exec(vmlText)) !== null) {
+          const block = match[0];
+          if (!/<x:ClientData\b[^>]*ObjectType\s*=\s*["']Checkbox["']/i.test(block)) continue;
+
+          const idMatch = /\bid\s*=\s*["']([^"']+)["']/i.exec(block);
+          const rawId = idMatch ? idMatch[1] : '';
+          const numIdMatch = /(?:_s|^)(\d+)$/i.exec(rawId);
+          const shapeId = numIdMatch ? numIdMatch[1] : rawId;
+
+          const tbMatch = /<v:textbox\b[\s\S]*?<\/v:textbox>/i.exec(block);
+          const labelDayIdx = tbMatch ? matchWeekdayIndexFromText(tbMatch[0]) : -1;
+
+          const anchorMatch = /<x:Anchor>([^<]+)<\/x:Anchor>/i.exec(block);
+          let col1 = 999, dx1 = 0, row1 = 999;
+          if (anchorMatch) {
+            const nums = anchorMatch[1].split(',').map(n => parseInt(n.trim(), 10));
+            if (nums.length >= 4 && !nums.slice(0, 4).some(isNaN)) {
+              col1 = nums[0];
+              dx1 = nums[1];
+              row1 = nums[2];
+            }
+          }
+
+          const fmlaMatch = /<x:FmlaLink>([^<]+)<\/x:FmlaLink>/i.exec(block);
+          const vmlFmlaLink = fmlaMatch ? decodeHtmlEntities(fmlaMatch[1]).trim() : '';
+
+          checkboxes.push({
+            vmlPath,
+            rawId,
+            shapeId,
+            ctrlPropPath: shapeIdToCtrlProp.get(shapeId) || null,
+            labelDayIdx,
+            col1,
+            dx1,
+            row1,
+            vmlFmlaLink,
+            dayIdx: labelDayIdx
+          });
+        }
+      }
+
+      if (checkboxes.length === 0) {
+        return { foundCheckboxes: false, linkedCellUpdates };
+      }
+
+      // 4) Etiket metninden eşleşmeyen kutucuklar varsa 10. satırdaki (0-tabanlı 7..12) 7 kutuyu soldan sağa günlere ata
+      const assignedDays = new Set(checkboxes.filter(cb => cb.dayIdx >= 0).map(cb => cb.dayIdx));
+      if (assignedDays.size < 7) {
+        let rowCandidates = checkboxes.filter(cb => cb.row1 >= 7 && cb.row1 <= 12);
+        if (rowCandidates.length !== 7 && checkboxes.length === 7) {
+          rowCandidates = checkboxes.slice();
+        }
+        if (rowCandidates.length === 7) {
+          rowCandidates
+            .slice()
+            .sort((a, b) => (a.col1 * 10000 + a.dx1) - (b.col1 * 10000 + b.dx1))
+            .forEach((cb, idx) => {
+              if (cb.dayIdx < 0) cb.dayIdx = idx;
+            });
+        }
+      }
+
+      const dayCheckboxes = checkboxes.filter(cb => cb.dayIdx >= 0 && cb.dayIdx < WEEKDAYS.length);
+      if (dayCheckboxes.length === 0) {
+        return { foundCheckboxes: false, linkedCellUpdates };
+      }
+
+      // 5) Her gün kutucuğu için ctrlProp XML, VML ve bağlı hücre (fmlaLink) bilgisini güncelle
+      const vmlReplacementsByPath = new Map();
+
+      for (const cb of dayCheckboxes) {
+        const isChecked = selectedSet.has(WEEKDAYS[cb.dayIdx].key);
+        let fmlaLink = cb.vmlFmlaLink;
+
+        // 5a) xl/ctrlProps/ctrlPropN.xml güncellemesi
+        if (cb.ctrlPropPath && zip.file(cb.ctrlPropPath)) {
+          try {
+            const cpText = await zip.file(cb.ctrlPropPath).async('string');
+            const cpDoc = parseXmlSafe(parser, cpText, cb.ctrlPropPath);
+            const root = cpDoc.documentElement;
+            if (root) {
+              if (isChecked) root.setAttribute('checked', 'Checked');
+              else root.removeAttribute('checked');
+
+              const cpLink = root.getAttribute('fmlaLink');
+              if (cpLink) fmlaLink = cpLink;
+
+              zip.file(cb.ctrlPropPath, serializeXmlDoc(cpDoc));
+            }
+          } catch (cpErr) {
+            console.warn('ctrlProp güncellenemedi:', cb.ctrlPropPath, cpErr);
+          }
+        }
+
+        // 5b) Bağlı hücre (fmlaLink) güncellemesini kuyruğa ekle
+        if (fmlaLink) {
+          const parsedLink = parseFmlaLink(fmlaLink, 'BAŞLIK');
+          if (parsedLink) {
+            linkedCellUpdates.push({ ...parsedLink, value: isChecked });
+          }
+        }
+
+        // 5c) VML <x:Checked> durumunu kaydet
+        if (!vmlReplacementsByPath.has(cb.vmlPath)) {
+          vmlReplacementsByPath.set(cb.vmlPath, new Map());
+        }
+        vmlReplacementsByPath.get(cb.vmlPath).set(cb.rawId, isChecked);
+      }
+
+      // 6) VML dosyalarını diğer şekillere dokunmadan güncelle
+      for (const [vmlPath, idMap] of vmlReplacementsByPath.entries()) {
+        const origVml = vmlContents.get(vmlPath);
+        if (!origVml) continue;
+        const updatedVml = origVml.replace(/<v:shape\b[\s\S]*?<\/v:shape>/gi, (shapeBlock) => {
+          const idMatch = /\bid\s*=\s*["']([^"']+)["']/i.exec(shapeBlock);
+          const rawId = idMatch ? idMatch[1] : '';
+          if (!idMap.has(rawId)) return shapeBlock;
+          const isChecked = idMap.get(rawId);
+
+          return shapeBlock.replace(/<x:ClientData\b[^>]*>[\s\S]*?<\/x:ClientData>/i, (cdBlock) => {
+            let cleaned = cdBlock.replace(/[ \t]*\r?\n?[ \t]*(?:<x:Checked\b[^>]*\/>|<x:Checked\b[^>]*>[\s\S]*?<\/x:Checked>)/gi, '');
+            if (isChecked) {
+              cleaned = cleaned.replace(/(<\/x:ClientData>)/i, '\n   <x:Checked>1</x:Checked>\n  $1');
+            }
+            return cleaned;
+          });
+        });
+        zip.file(vmlPath, updatedVml);
+      }
+
+      return { foundCheckboxes: true, linkedCellUpdates };
     }
 
     /**
@@ -1945,24 +2305,66 @@
 
         const mCount = state.course.moduleCount;
 
-        // A) BAŞLIK SAYFASI
-        await patchWorksheet('BAŞLIK', 'BAŞLIK', (doc) => {
+        // A) BAŞLIK SAYFASI (ve gün onay kutucukları)
+        const selectedCourseDays = normalizeCourseDays(state.course.courseDays);
+        const baslikPath = resolveSheetPath(sheetPathMap, 'BAŞLIK', 'BAŞLIK');
+        let dayLinkedUpdates = [];
+
+        if (baslikPath && zip.file(baslikPath)) {
+          const baslikXmlText = await zip.file(baslikPath).async('string');
+          const baslikDoc = parseXmlSafe(parser, baslikXmlText, 'BAŞLIK');
           const c = state.course;
-          setCell(doc, 'B', 2, c.institutionName, 'string');
-          setCell(doc, 'B', 4, c.academicYear, 'string');
-          setCell(doc, 'E', 8, c.teacherName, 'string');
-          setCell(doc, 'E', 9, c.courseName, 'string');
-          setCell(doc, 'E', 10, c.courseDays, 'string');
-          setCell(doc, 'E', 11, c.totalHours, 'number');
-          setCell(doc, 'E', 12, c.courseNumber, 'string');
-          setCell(doc, 'E', 13, c.startDate, 'date');
-          setCell(doc, 'E', 14, c.endDate, 'date');
-          setCell(doc, 'E', 15, mCount, 'number');
-          setCell(doc, 'E', 16, c.passingGrade !== '' ? c.passingGrade : 50, 'number');
-          setCell(doc, 'E', 17, c.address, 'string');
-          setCell(doc, 'E', 19, c.vicePrincipal, 'string');
-          setCell(doc, 'E', 20, c.principal, 'string');
+
+          setCell(baslikDoc, 'B', 2, c.institutionName, 'string');
+          setCell(baslikDoc, 'B', 4, c.academicYear, 'string');
+          setCell(baslikDoc, 'E', 8, c.teacherName, 'string');
+          setCell(baslikDoc, 'E', 9, c.courseName, 'string');
+
+          // Şablondaki gün kutucuklarını (VML + ctrlProps + bağlı hücreler) işaretle
+          const cbResult = await patchBaslikDayCheckboxes(
+            zip, parser, sheetPathMap, baslikPath, baslikDoc, selectedCourseDays
+          );
+          dayLinkedUpdates = cbResult.linkedCellUpdates || [];
+
+          // Yalnızca şablonda hiç onay kutusu bulunamazsa geriye dönük uyumluluk için E10'a metin yaz
+          if (!cbResult.foundCheckboxes) {
+            setCell(baslikDoc, 'E', 10, selectedCourseDays.join(' - '), 'string');
+          }
+
+          setCell(baslikDoc, 'E', 11, c.totalHours, 'number');
+          setCell(baslikDoc, 'E', 12, c.courseNumber, 'string');
+          setCell(baslikDoc, 'E', 13, c.startDate, 'date');
+          setCell(baslikDoc, 'E', 14, c.endDate, 'date');
+          setCell(baslikDoc, 'E', 15, mCount, 'number');
+          setCell(baslikDoc, 'E', 16, c.passingGrade !== '' ? c.passingGrade : 50, 'number');
+          setCell(baslikDoc, 'E', 17, c.address, 'string');
+          setCell(baslikDoc, 'E', 19, c.vicePrincipal, 'string');
+          setCell(baslikDoc, 'E', 20, c.principal, 'string');
+
+          // BAŞLIK sayfasına bağlı kutucuk hücreleri varsa doğrudan uygula
+          dayLinkedUpdates
+            .filter(u => resolveSheetPath(sheetPathMap, u.sheetName) === baslikPath)
+            .forEach(u => setCell(baslikDoc, u.col, u.row, u.value, 'boolean'));
+
+          zip.file(baslikPath, serializeXmlDoc(baslikDoc));
+        }
+
+        // Diğer sayfalara (örn. Sayfa3) bağlı kutucuk hücreleri varsa onları da boolean olarak güncelle
+        const otherLinkedByPath = new Map();
+        dayLinkedUpdates.forEach(u => {
+          const targetPath = resolveSheetPath(sheetPathMap, u.sheetName);
+          if (targetPath && targetPath !== baslikPath) {
+            if (!otherLinkedByPath.has(targetPath)) otherLinkedByPath.set(targetPath, []);
+            otherLinkedByPath.get(targetPath).push(u);
+          }
         });
+        for (const [targetPath, updates] of otherLinkedByPath.entries()) {
+          if (!zip.file(targetPath)) continue;
+          const xmlText = await zip.file(targetPath).async('string');
+          const targetDoc = parseXmlSafe(parser, xmlText, targetPath);
+          updates.forEach(u => setCell(targetDoc, u.col, u.row, u.value, 'boolean'));
+          zip.file(targetPath, serializeXmlDoc(targetDoc));
+        }
 
         // B) KURSİYERLER SAYFASI (E6:G30)
         await patchWorksheet('KURSİYERLER', 'KURSİYER', (doc) => {
@@ -2176,7 +2578,7 @@
         ...state.course,
         teacherName: 'Ayşe KARADENİZ',
         courseName: 'Bilgisayar İşletmenliği (Operatörlüğü)',
-        courseDays: 'Pazartesi - Çarşamba - Cuma',
+        courseDays: ['Pazartesi', 'Çarşamba', 'Cuma'],
         totalHours: 160,
         courseNumber: '2026-5301',
         startDate: '2026-10-05',
@@ -2267,6 +2669,7 @@
             appCriteria: parsed.appCriteria || {},
             appScores: parsed.appScores || {}
           };
+          state.course.courseDays = normalizeCourseDays(state.course.courseDays);
           ensureModuleArrayLength();
           saveState();
           render();
